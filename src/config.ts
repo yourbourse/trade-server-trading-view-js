@@ -68,8 +68,12 @@ const CONFIG: AppConfig = {
         // Custom host.showNotification() calls (our notificationService) still work.
         // Trade Server symbol names/descriptions are not guaranteed to be uppercase;
         // disable forced uppercasing so the library displays them as returned.
-        disabled_features: ['trading_notifications', 'uppercase_instrument_names'],
-        enabled_features: [],
+        // The bar-close countdown is computed from the session grid and does not match Trade Server bars.
+        disabled_features: ['trading_notifications', 'uppercase_instrument_names', 'countdown'],
+        // Trade Server stamps bars on its own clock, not from the session start, so TradingView must not
+        // re-align them. With this flag TradingView does not build missing resolutions and does not
+        // support has_empty_bars.
+        enabled_features: ['disable_resolution_rebuild'],
         // Chart storage disabled to avoid CORS issues with saveload.tradingview.com
         fullscreen: false,
         autosize: true,
