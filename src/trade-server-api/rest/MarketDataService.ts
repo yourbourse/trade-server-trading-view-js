@@ -241,6 +241,10 @@ export class MarketDataService {
                 candleCount: response.data?.d?.length || 0,
             });
 
+            if (!response.data) {
+                throw new Error(`Failed to fetch bars for ${symbol} ${interval}`);
+            }
+
             return response.data;
             // eslint-disable-next-line @typescript-eslint/no-explicit-any
         } catch (error: any) {

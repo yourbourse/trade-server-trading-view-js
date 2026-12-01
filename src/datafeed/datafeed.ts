@@ -31,7 +31,7 @@ import { createLogger } from '../utils/logger.js';
 import { getErrorStatus } from '../utils/apiError';
 import { unescape } from 'lodash-es';
 import { buildSessionString, sessionDays } from '../utils/symbolSessions.js';
-import { isQuoteInsideBar, toBarTime } from '../utils/barTime.js';
+import { isQuoteInsideBar, maxCandleDelayMs, toBarTime } from '../utils/barTime.js';
 import { DEFAULT_TIMEZONE, fetchServerTimezone, toChartTimezone } from '../utils/serverTimezone.js';
 import {
     formatOrDash,
@@ -123,6 +123,12 @@ function buildExtendedSymbolInfo(symbolInfo: Symbol, timezone: Timezone): Extend
  * Longer idle symbols are pruned so the Maps cannot grow without bound.
  */
 const QUOTE_CACHE_IDLE_EVICT_MS = 30_000;
+
+/** Largest `maxResults` the server accepts for `/charts` (1..1000 in the public API spec). */
+const MAX_BARS_PER_REQUEST = 1000;
+
+/** The shortest month, the spacing assumed between M bars when sizing a request. */
+const SHORTEST_MONTH_MS = 28 * 24 * 60 * 60 * 1000;
 
 interface QuoteSubscription {
     symbols: string[];
@@ -298,7 +304,7 @@ class Datafeed implements IDatafeedChartApi, IDatafeedQuotesApi {
         onHistoryCallback: HistoryCallback,
         onErrorCallback: DatafeedErrorCallback
     ): void {
-        const { from, to, countBack, firstDataRequest } = periodParams;
+        const { from, to, countBack } = periodParams;
         logger.debug(
             'getBars:',
             symbolInfo.name,
@@ -316,47 +322,16 @@ class Datafeed implements IDatafeedChartApi, IDatafeedQuotesApi {
             return;
         }
 
-        // Per TradingView docs, countBack has higher priority than from.
-        // Request countBack bars ending at 'to' using descending sort, then reverse for TV.
-        // The server's 'to' is inclusive and TradingView's is not, so on later pages the bar at 'to'
-        // was already returned by the previous page: request one more bar and drop it below.
-        this.api.marketData
-            .getHistoricalBars(
-                symbolInfo.name,
-                interval,
-                0, // Don't constrain 'from' - countBack takes priority
-                to * 1000000, // Convert seconds to microseconds
-                firstDataRequest ? countBack : countBack + 1,
-                'desc'
-            )
-            .then((response) => {
-                logger.debug('getBars response:', {
-                    symbol: response?.s,
-                    interval: response?.i,
-                    candleCount: response?.d?.length || 0,
-                    firstCandle: response?.d?.[0],
-                    lastCandle: response?.d?.[response.d.length - 1],
-                });
+        // Once the history is exhausted, TradingView keeps asking for older pages, down to dates before 1970.
+        // The server rejects a negative 'to'.
+        if (to <= 0) {
+            onHistoryCallback([], { noData: true });
+            return;
+        }
 
-                const candles = response?.d || [];
-                const days = sessionDays(symbolInfo.session);
-                const toMs = to * 1000;
-
-                // Convert candles to TradingView bar format
-                const bars = candles
-                    .map((candle: Candle) => ({
-                        time: toBarTime(candle.t, interval, this.serverTimezone, days),
-                        open: candle.o,
-                        high: candle.h,
-                        low: candle.l,
-                        close: candle.c,
-                        volume: candle.v || 0,
-                    }))
-                    .filter((bar) => firstDataRequest || bar.time < toMs);
-
+        this.loadBars(symbolInfo, interval, periodParams)
+            .then((bars) => {
                 if (bars.length > 0) {
-                    // Results are in descending order, reverse to ascending for TradingView
-                    bars.reverse();
                     logger.debug('Returning bars:', bars.length, 'first:', bars[0], 'last:', bars[bars.length - 1]);
                     onHistoryCallback(bars, { noData: false });
                 } else {
@@ -369,6 +344,85 @@ class Datafeed implements IDatafeedChartApi, IDatafeedQuotesApi {
                 logger.error('getBars error:', error);
                 onErrorCallback(error instanceof Error ? error.message : String(error));
             });
+    }
+
+    /**
+     * Bars of one getBars page, oldest first. TradingView treats the page as covering [from, to) and
+     * never asks for that range again, so the page holds every bar in it, plus older bars until there
+     * are countBack (TradingView docs: getBars, "Correct amount of data"). A page longer than
+     * MAX_BARS_PER_REQUEST is loaded in several requests, newest first.
+     */
+    private async loadBars(
+        symbolInfo: LibrarySymbolInfo,
+        interval: CandleInterval,
+        { from, to, countBack, firstDataRequest }: PeriodParams
+    ): Promise<Bar[]> {
+        const days = sessionDays(symbolInfo.session);
+        const fromMs = from * 1000;
+        const toMs = to * 1000;
+        // Sizes the request for the rest of [from, to); an estimate that comes out short costs more requests, not a bar
+        const barSpacingMs = this.getFixedIntervalDurationMs(interval) ?? SHORTEST_MONTH_MS;
+        const bars: Bar[] = [];
+        // The server filters by candle time, which for D/W/M can be later than the bar time, so the first
+        // request reaches that much past 'to'.
+        let requestTo = (toMs + maxCandleDelayMs(interval)) * 1000;
+        // On later pages, bars at or after 'to' are dropped below: the previous page returned them. Usually that is
+        // the bar at 'to' (the server's 'to' is inclusive), so one more bar is requested; if more are dropped, the
+        // next request asks for the rest.
+        let boundaryBars = firstDataRequest ? 0 : 1;
+
+        for (;;) {
+            // Until countBack is reached, ask for the missing bars. After that, ask for as many bars as fit between
+            // 'from' and the oldest bar so far, plus one: an answer that goes past 'from' shows the range is complete.
+            const missing = countBack - bars.length;
+            const oldestMs = bars[bars.length - 1]?.time ?? toMs;
+            const wanted = missing > 0 ? missing + boundaryBars : Math.floor((oldestMs - fromMs) / barSpacingMs) + 1;
+            const maxResults = Math.min(wanted, MAX_BARS_PER_REQUEST);
+            const response = await this.api.marketData.getHistoricalBars(
+                symbolInfo.name,
+                interval,
+                0, // No 'from': reaching countBack can take bars older than it
+                requestTo,
+                maxResults,
+                'desc'
+            );
+            const candles = response.d ?? [];
+            logger.debug('getBars request:', { to: requestTo, maxResults, received: candles.length });
+
+            for (const candle of candles) {
+                const time = toBarTime(candle.t, interval, this.serverTimezone, days);
+                if (!firstDataRequest && time >= toMs) {
+                    continue;
+                }
+                // Older than the page and not needed for countBack
+                if (time < fromMs && bars.length >= countBack) {
+                    break;
+                }
+                bars.push({
+                    time,
+                    open: candle.o,
+                    high: candle.h,
+                    low: candle.l,
+                    close: candle.c,
+                    volume: candle.v || 0,
+                });
+            }
+
+            const oldest = candles[candles.length - 1];
+            // Fewer candles than requested: the server has nothing older.
+            // A candle after 'to' would not move the next request back, so stop rather than loop.
+            if (!oldest || candles.length < maxResults || oldest.t > requestTo) {
+                break;
+            }
+            // countBack reached, and the candles went back to 'from': the whole range is loaded
+            if (bars.length >= countBack && toBarTime(oldest.t, interval, this.serverTimezone, days) <= fromMs) {
+                break;
+            }
+            requestTo = oldest.t - 1;
+            boundaryBars = 0;
+        }
+
+        return bars.reverse();
     }
 
     private getBarL1ListenerId(subscriberUID: string): string {

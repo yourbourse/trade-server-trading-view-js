@@ -80,6 +80,14 @@ export function toBarTime(
 }
 
 /**
+ * How much later than its bar time a Trade Server candle can be stamped. A D/W/M candle stamped at
+ * midnight west of UTC is up to 12 hours after its bar time; a day covers every timezone.
+ */
+export function maxCandleDelayMs(interval: CandleInterval): number {
+    return isDateInterval(interval) ? DAY_MS : 0;
+}
+
+/**
  * Whether a quote at `quoteTimeMs` belongs to the bar at `barTime` (a time from `toBarTime`).
  * For D/W/M the quote time is moved to its server-timezone date first, so it is compared
  * with the bar on the same scale.
