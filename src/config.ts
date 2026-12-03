@@ -5,7 +5,7 @@
 import type { AppConfig } from './types/AppConfig';
 import type { TradingTerminalWidgetOptions } from '../charting_library/charting_library';
 import { ResolutionString } from '../charting_library/datafeed-api';
-import { Interval } from './schema/public-api';
+import { CandleInterval } from './schema/public-api';
 import { createLogger } from './utils/logger.js';
 import { TradeServerConfig } from './types/TradeServerConfig';
 
@@ -68,8 +68,12 @@ const CONFIG: AppConfig = {
         // Custom host.showNotification() calls (our notificationService) still work.
         // Trade Server symbol names/descriptions are not guaranteed to be uppercase;
         // disable forced uppercasing so the library displays them as returned.
-        disabled_features: ['trading_notifications', 'uppercase_instrument_names'],
-        enabled_features: [],
+        // The bar-close countdown is computed from the session grid and does not match Trade Server bars.
+        disabled_features: ['trading_notifications', 'uppercase_instrument_names', 'countdown'],
+        // Trade Server stamps bars on its own clock, not from the session start, so TradingView must not
+        // re-align them. With this flag TradingView does not build missing resolutions and does not
+        // support has_empty_bars.
+        enabled_features: ['disable_resolution_rebuild'],
         // Chart storage disabled to avoid CORS issues with saveload.tradingview.com
         fullscreen: false,
         autosize: true,
@@ -106,12 +110,12 @@ const CONFIG: AppConfig = {
             M: 'M',
             // TradingView "1M" is one month; API "1M" is one minute — must map explicitly
             '1M': 'M',
-        } as Record<ResolutionString, Interval>,
+            // Cast is needed only because ResolutionString is a branded string type.
+        } as Partial<Record<ResolutionString, CandleInterval>>,
         // Auto-subscribe to channels on connection
         autoSubscribe: {
             orders: true,
             positions: true,
-            balances: false,
             accountStates: true,
             trades: false,
         },
