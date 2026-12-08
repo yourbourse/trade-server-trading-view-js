@@ -53,30 +53,12 @@ export function toUtcDate(ms: number, timeZone: string): number {
 }
 
 /**
- * TradingView bar time (ms) for a Trade Server candle timestamp (µs).
- *
- * W/M bars are moved forward to the first day in `sessionDays` (`getUTCDay` numbering):
- * TradingView labels them with the first trading day and looks for the slot of a new
- * realtime bar from it. An empty `sessionDays` leaves the date as is.
+ * TradingView bar time (ms) for a Trade Server candle timestamp (µs): the candle time for
+ * intraday intervals, its server-timezone calendar date at 00:00 UTC for D/W/M.
  */
-export function toBarTime(
-    tMicros: number,
-    interval: CandleInterval,
-    timeZone: string,
-    sessionDays: ReadonlySet<number>
-): number {
+export function toBarTime(tMicros: number, interval: CandleInterval, timeZone: string): number {
     const ms = Math.floor(tMicros / 1000);
-    if (!isDateInterval(interval)) {
-        return ms;
-    }
-
-    let time = toUtcDate(ms, timeZone);
-    if (interval !== 'D' && sessionDays.size > 0) {
-        for (let step = 0; step < 6 && !sessionDays.has(new Date(time).getUTCDay()); step++) {
-            time += DAY_MS;
-        }
-    }
-    return time;
+    return isDateInterval(interval) ? toUtcDate(ms, timeZone) : ms;
 }
 
 /**
