@@ -67,3 +67,17 @@ export function buildSessionString(sessions: Session[]): string {
         .map(([rangesKey, days]) => `${rangesKey}:${days.sort((a, b) => a - b).join('')}`)
         .join('|');
 }
+
+/**
+ * Days of the week in a session string built by `buildSessionString`, numbered as
+ * `Date.prototype.getUTCDay` (0 = Sunday). The string itself uses TradingView numbering (1 = Sunday).
+ */
+export function sessionDays(session: string): ReadonlySet<number> {
+    const days = new Set<number>();
+    for (const segment of session.split('|')) {
+        for (const digit of segment.split(':')[1] ?? '') {
+            days.add(Number(digit) - 1);
+        }
+    }
+    return days;
+}
