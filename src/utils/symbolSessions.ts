@@ -1,8 +1,9 @@
 /**
  * Converts Trade Server `Session` entries into a TradingView session string
- * (e.g. "0900-1700:23456"). The datafeed passes quote sessions (`Symbol.q`), since
- * those reflect when price data exists; trade sessions (`Symbol.t`) only gate
- * order execution. See:
+ * (e.g. "0900-1700:23456"). The datafeed passes it as `session_display`, the trading hours
+ * shown in Symbol info and the market status; the chart's own `session` is 24x7 and is set
+ * in the datafeed. Quote sessions (`Symbol.q`) are used, since those reflect when price data
+ * exists; trade sessions (`Symbol.t`) only gate order execution. See:
  * https://www.tradingview.com/charting-library-docs/latest/connecting_data/time-and-sessions/Trading-Sessions
  */
 
@@ -66,18 +67,4 @@ export function buildSessionString(sessions: Session[]): string {
     return Array.from(daysByRangesKey.entries())
         .map(([rangesKey, days]) => `${rangesKey}:${days.sort((a, b) => a - b).join('')}`)
         .join('|');
-}
-
-/**
- * Days of the week in a session string built by `buildSessionString`, numbered as
- * `Date.prototype.getUTCDay` (0 = Sunday). The string itself uses TradingView numbering (1 = Sunday).
- */
-export function sessionDays(session: string): ReadonlySet<number> {
-    const days = new Set<number>();
-    for (const segment of session.split('|')) {
-        for (const digit of segment.split(':')[1] ?? '') {
-            days.add(Number(digit) - 1);
-        }
-    }
-    return days;
 }

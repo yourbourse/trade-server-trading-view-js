@@ -30,7 +30,7 @@ import type { ResponseType } from '../trade-server-api/types/websocket-messages.
 import { createLogger } from '../utils/logger.js';
 import { getErrorStatus } from '../utils/apiError';
 import { unescape } from 'lodash-es';
-import { buildSessionString, sessionDays } from '../utils/symbolSessions.js';
+import { buildSessionString } from '../utils/symbolSessions.js';
 import { isQuoteInsideBar, maxCandleDelayMs, toBarTime } from '../utils/barTime.js';
 import { DEFAULT_TIMEZONE, fetchServerTimezone, toChartTimezone } from '../utils/serverTimezone.js';
 import {
@@ -74,6 +74,15 @@ export type ExtendedSymbolInfo = LibrarySymbolInfo & SecurityInfoFields;
  */
 export type ExtendedSymbolInfoFieldKey = keyof SecurityInfoFields;
 
+// Trade Server stamps candles on its own clock grid and the chart must draw every candle where the server
+// put it, so the chart session covers all time; the symbol's real hours go to session_display.
+const CHART_SESSION = '24x7';
+
+// The intraday resolutions Trade Server has candles for.
+const INTRADAY_RESOLUTIONS: string[] = CONFIG.marketData.historyResolutions.filter((resolution) =>
+    /^\d+$/.test(resolution)
+);
+
 function buildExtendedSymbolInfo(symbolInfo: Symbol, timezone: Timezone): ExtendedSymbolInfo {
     // dp is the number of decimal places, pricescale = 10^dp. dp = 0 is a valid
     // value (whole-unit quotes), so only fall back when it is actually absent.
@@ -83,7 +92,8 @@ function buildExtendedSymbolInfo(symbolInfo: Symbol, timezone: Timezone): Extend
         name: symbolInfo.n,
         description: unescape(symbolInfo.d),
         type: 'forex',
-        session: buildSessionString(symbolInfo.q),
+        session: CHART_SESSION,
+        session_display: buildSessionString(symbolInfo.q),
         timezone,
         currency_code: symbolInfo.p,
         // Empty: no broker/exchange name is displayed in the chart legend.
@@ -93,6 +103,7 @@ function buildExtendedSymbolInfo(symbolInfo: Symbol, timezone: Timezone): Extend
         pricescale: pricescale,
         format: 'price',
         has_intraday: true,
+        intraday_multipliers: INTRADAY_RESOLUTIONS,
         has_weekly_and_monthly: true,
         weekly_multipliers: ['1'],
         monthly_multipliers: ['1'],
@@ -359,7 +370,6 @@ class Datafeed implements IDatafeedChartApi, IDatafeedQuotesApi {
         interval: CandleInterval,
         { from, to, countBack, firstDataRequest }: PeriodParams
     ): Promise<Bar[]> {
-        const days = sessionDays(symbolInfo.session);
         const fromMs = from * 1000;
         const toMs = to * 1000;
         // Sizes the request for the rest of [from, to); an estimate that comes out short costs more requests, not a bar
@@ -392,7 +402,7 @@ class Datafeed implements IDatafeedChartApi, IDatafeedQuotesApi {
             logger.debug('getBars request:', { to: requestTo, maxResults, received: candles.length });
 
             for (const candle of candles) {
-                const time = toBarTime(candle.t, interval, this.serverTimezone, days);
+                const time = toBarTime(candle.t, interval, this.serverTimezone);
                 if (!firstDataRequest && time >= toMs) {
                     continue;
                 }
@@ -417,7 +427,7 @@ class Datafeed implements IDatafeedChartApi, IDatafeedQuotesApi {
                 break;
             }
             // countBack reached, and the candles went back to 'from': the whole range is loaded
-            if (bars.length >= countBack && toBarTime(oldest.t, interval, this.serverTimezone, days) <= fromMs) {
+            if (bars.length >= countBack && toBarTime(oldest.t, interval, this.serverTimezone) <= fromMs) {
                 break;
             }
             requestTo = oldest.t - 1;
@@ -540,7 +550,6 @@ class Datafeed implements IDatafeedChartApi, IDatafeedQuotesApi {
             return;
         }
 
-        const days = sessionDays(symbolInfo.session);
         const candleCallback = (data: unknown) => {
             const subscriber = this.subscribers[subscriberUID];
             if (!subscriber) {
@@ -559,7 +568,7 @@ class Datafeed implements IDatafeedChartApi, IDatafeedQuotesApi {
             }
 
             const bar: Bar = {
-                time: toBarTime(candle.t, subscriber.interval, this.serverTimezone, days),
+                time: toBarTime(candle.t, subscriber.interval, this.serverTimezone),
                 open: candle.o,
                 high: candle.h,
                 low: candle.l,
