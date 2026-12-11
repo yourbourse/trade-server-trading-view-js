@@ -21,15 +21,101 @@ import type {
     QuotesCallback,
     QuotesErrorCallback,
     QuoteOkData,
+    Timezone,
 } from '../../charting_library/datafeed-api';
 import { SubscriberInfo } from './SubscriberInfo';
 import { TradeServerClient } from '../trade-server-api/TradeServerClient.js';
 import { CandleInterval } from '../schema/public-api/types.gen.js';
 import type { ResponseType } from '../trade-server-api/types/websocket-messages.js';
 import { createLogger } from '../utils/logger.js';
+import { getErrorStatus } from '../utils/apiError';
 import { unescape } from 'lodash-es';
+import { buildSessionString, sessionDays } from '../utils/symbolSessions.js';
+import { isQuoteInsideBar, maxCandleDelayMs, toBarTime } from '../utils/barTime.js';
+import { DEFAULT_TIMEZONE, fetchServerTimezone, toChartTimezone } from '../utils/serverTimezone.js';
+import {
+    formatOrDash,
+    formatOrUnlimited,
+    formatAllowedOrderTypes,
+    formatAllowedTimeInForce,
+} from '../utils/symbolInfoFields.js';
 
 const logger = createLogger({ prefix: '[Datafeed]' });
+
+/**
+ * Curated extra fields surfaced in the Security Info dialog via
+ * `additional_symbol_info_fields` (see widgetOptions in app.ts). All values are
+ * pre-formatted display strings.
+ */
+export interface SecurityInfoFields {
+    lotSize: string;
+    tickValue: string;
+    tickSize: string;
+    minVolume: string;
+    maxVolume: string;
+    volumeStep: string;
+    baseCurrency: string;
+    profitCurrency: string;
+    marginCurrency: string;
+    marginPercent: string;
+    swapLong: string;
+    swapShort: string;
+    swapMode: string;
+    tradeMode: string;
+    allowedOrderTypes: string;
+    allowedTimeInForce: string;
+}
+
+export type ExtendedSymbolInfo = LibrarySymbolInfo & SecurityInfoFields;
+
+/**
+ * Keys of `SecurityInfoFields`. Used in app.ts to type-check
+ * `additional_symbol_info_fields`'s `propertyName` entries so the two stay in sync.
+ */
+export type ExtendedSymbolInfoFieldKey = keyof SecurityInfoFields;
+
+function buildExtendedSymbolInfo(symbolInfo: Symbol, timezone: Timezone): ExtendedSymbolInfo {
+    // dp is the number of decimal places, pricescale = 10^dp. dp = 0 is a valid
+    // value (whole-unit quotes), so only fall back when it is actually absent.
+    const pricescale = Math.pow(10, symbolInfo.dp ?? 5);
+
+    return {
+        name: symbolInfo.n,
+        description: unescape(symbolInfo.d),
+        type: 'forex',
+        session: buildSessionString(symbolInfo.q),
+        timezone,
+        currency_code: symbolInfo.p,
+        // Empty: no broker/exchange name is displayed in the chart legend.
+        exchange: '',
+        listed_exchange: '',
+        minmov: 1,
+        pricescale: pricescale,
+        format: 'price',
+        has_intraday: true,
+        has_weekly_and_monthly: true,
+        weekly_multipliers: ['1'],
+        monthly_multipliers: ['1'],
+        supported_resolutions: CONFIG.marketData.historyResolutions as ResolutionString[],
+        // Curated extra fields shown in the Security Info dialog (additional_symbol_info_fields in app.ts)
+        lotSize: formatOrDash(symbolInfo.l),
+        tickValue: formatOrDash(symbolInfo.tv),
+        tickSize: formatOrDash(symbolInfo.tz),
+        minVolume: formatOrDash(symbolInfo.min),
+        maxVolume: formatOrUnlimited(symbolInfo.max),
+        volumeStep: formatOrDash(symbolInfo.i),
+        baseCurrency: formatOrDash(symbolInfo.b),
+        profitCurrency: formatOrDash(symbolInfo.p),
+        marginCurrency: formatOrDash(symbolInfo.m),
+        marginPercent: symbolInfo.pct !== undefined ? `${symbolInfo.pct}%` : '—',
+        swapLong: formatOrDash(symbolInfo.swL),
+        swapShort: formatOrDash(symbolInfo.swS),
+        swapMode: formatOrDash(symbolInfo.swM),
+        tradeMode: formatOrDash(symbolInfo.tm),
+        allowedOrderTypes: formatAllowedOrderTypes(symbolInfo),
+        allowedTimeInForce: formatAllowedTimeInForce(symbolInfo),
+    };
+}
 
 /**
  * After the last L1 listener drops, keep the last quote briefly so Watchlist
@@ -37,6 +123,12 @@ const logger = createLogger({ prefix: '[Datafeed]' });
  * Longer idle symbols are pruned so the Maps cannot grow without bound.
  */
 const QUOTE_CACHE_IDLE_EVICT_MS = 30_000;
+
+/** Largest `maxResults` the server accepts for `/charts` (1..1000 in the public API spec). */
+const MAX_BARS_PER_REQUEST = 1000;
+
+/** The shortest month, the spacing assumed between M bars when sizing a request. */
+const SHORTEST_MONTH_MS = 28 * 24 * 60 * 60 * 1000;
 
 interface QuoteSubscription {
     symbols: string[];
@@ -59,6 +151,12 @@ class Datafeed implements IDatafeedChartApi, IDatafeedQuotesApi {
     api: TradeServerClient;
     subscribers: Record<string, SubscriberInfo>;
     configurationData: DatafeedConfiguration;
+    // Both timezones are set before onReady calls back, so resolveSymbol and getBars always see them.
+    /** IANA server timezone; D/W/M bar dates and quote dates are taken in it. */
+    private serverTimezone: string;
+    /** Symbol timezone for TradingView, chosen from its list by toChartTimezone. */
+    private chartTimezone: Timezone;
+    private serverTimezoneReady: Promise<void>;
     // Quote-related properties
     private quoteSubscriptions: Map<string, QuoteSubscription>;
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -83,6 +181,13 @@ class Datafeed implements IDatafeedChartApi, IDatafeedQuotesApi {
         this.l1Listeners = new Map();
         this.quoteCacheEvictTimers = new Map();
         this.reconnectRegistered = false;
+        this.serverTimezone = DEFAULT_TIMEZONE;
+        this.chartTimezone = DEFAULT_TIMEZONE;
+        // Started here so /now runs alongside the rest of app startup; onReady waits for it
+        this.serverTimezoneReady = fetchServerTimezone(tradeServerClient.account).then((timezone) => {
+            this.serverTimezone = timezone;
+            this.chartTimezone = toChartTimezone(timezone);
+        });
         logger.debug('✅ Datafeed implements:', {
             hasOnReady: typeof this.onReady === 'function',
             hasGetQuotes: typeof this.getQuotes === 'function',
@@ -103,10 +208,10 @@ class Datafeed implements IDatafeedChartApi, IDatafeedQuotesApi {
     onReady(callback: (config: DatafeedConfiguration) => void): void {
         logger.debug('⚙️ onReady called by TradingView');
         logger.debug('Configuration data:', this.configurationData);
-        setTimeout(() => {
+        void this.serverTimezoneReady.then(() => {
             callback(this.configurationData);
             logger.debug('✅ Configuration provided to TradingView');
-        }, 0);
+        });
     }
 
     /**
@@ -165,35 +270,29 @@ class Datafeed implements IDatafeedChartApi, IDatafeedQuotesApi {
         // Use TradeServerClient method which internally uses SDK
         this.api.marketData
             .getSymbolInfo(symbolName)
-            .then((symbolInfo: { n: string; d: string; dp?: number }) => {
-                // Calculate pricescale from decimal precision (dp)
-                // dp is the number of decimal places, pricescale = 10^dp
-                const pricescale = Math.pow(10, symbolInfo.dp || 5);
+            .then((symbolInfo: Symbol) => {
+                if (!symbolInfo.q || symbolInfo.q.length === 0) {
+                    logger.warn('resolveSymbol: symbol has no quote sessions:', symbolName);
+                    onResolveErrorCallback('Symbol has no quote sessions');
+                    return;
+                }
 
-                const symbolData: LibrarySymbolInfo = {
-                    name: symbolInfo.n,
-                    description: unescape(symbolInfo.d),
-                    type: 'forex',
-                    session: '24x7',
-                    timezone: 'Etc/UTC',
-                    // Empty: no broker/exchange name is displayed in the chart legend.
-                    exchange: '',
-                    listed_exchange: '',
-                    minmov: 1,
-                    pricescale: pricescale,
-                    format: 'price',
-                    has_intraday: true,
-                    has_weekly_and_monthly: true,
-                    weekly_multipliers: ['1'],
-                    monthly_multipliers: ['1'],
-                    supported_resolutions: CONFIG.marketData.historyResolutions as ResolutionString[],
-                };
-
-                onSymbolResolvedCallback(symbolData);
+                // Only the build is guarded: TradingView's callback may throw on its own
+                // (e.g. session parsing), and that must not also trigger the error callback.
+                let extendedInfo: ExtendedSymbolInfo;
+                try {
+                    extendedInfo = buildExtendedSymbolInfo(symbolInfo, this.chartTimezone);
+                } catch (error: unknown) {
+                    logger.error('resolveSymbol: failed to build symbol info for', symbolName, symbolInfo, error);
+                    onResolveErrorCallback('Failed to build symbol info');
+                    return;
+                }
+                onSymbolResolvedCallback(extendedInfo);
             })
             .catch((error: unknown) => {
-                logger.error('Error resolving symbol:', error);
-                onResolveErrorCallback('Symbol not found');
+                const status = getErrorStatus(error);
+                logger.error('Error resolving symbol:', symbolName, `(${status ?? 'unknown'})`, error);
+                onResolveErrorCallback(status === 404 ? 'Symbol not found' : 'Failed to load symbol info');
             });
     }
 
@@ -208,53 +307,38 @@ class Datafeed implements IDatafeedChartApi, IDatafeedQuotesApi {
         onErrorCallback: DatafeedErrorCallback
     ): void {
         const { from, to, countBack } = periodParams;
-        logger.debug('getBars:', symbolInfo.name, resolution, new Date(from * 1000), new Date(to * 1000), 'countBack:', countBack);
+        logger.debug(
+            'getBars:',
+            symbolInfo.name,
+            resolution,
+            new Date(from * 1000),
+            new Date(to * 1000),
+            'countBack:',
+            countBack
+        );
 
-        const interval = CONFIG.websocket.intervalMapping[resolution] as CandleInterval | undefined;
+        const interval = CONFIG.websocket.intervalMapping[resolution];
         if (!interval) {
             logger.warn(`Unsupported resolution: ${resolution}`);
             onHistoryCallback([], { noData: true });
             return;
         }
 
-        // Per TradingView docs, countBack has higher priority than from.
-        // Request countBack bars ending at 'to' using descending sort, then reverse for TV.
-        this.api.marketData
-            .getHistoricalBars(
-                symbolInfo.name,
-                interval,
-                0, // Don't constrain 'from' - countBack takes priority
-                to * 1000000, // Convert seconds to microseconds
-                countBack,
-                'desc'
-            )
-            .then((response) => {
-                logger.debug('getBars response:', {
-                    symbol: response?.s,
-                    interval: response?.i,
-                    candleCount: response?.d?.length || 0,
-                    firstCandle: response?.d?.[0],
-                    lastCandle: response?.d?.[response.d.length - 1],
-                });
+        // Once the history is exhausted, TradingView keeps asking for older pages, down to dates before 1970.
+        // The server rejects a negative 'to'.
+        if (to <= 0) {
+            onHistoryCallback([], { noData: true });
+            return;
+        }
 
-                const candles = response?.d || [];
-
-                if (candles.length > 0) {
-                    // Convert candles to TradingView bar format
-                    const bars = candles.map((candle: Candle) => ({
-                        time: Math.floor(candle.t / 1000), // Convert microseconds to milliseconds
-                        open: candle.o,
-                        high: candle.h,
-                        low: candle.l,
-                        close: candle.c,
-                        volume: candle.v || 0,
-                    }));
-                    // Results are in descending order, reverse to ascending for TradingView
-                    bars.reverse();
+        this.loadBars(symbolInfo, interval, periodParams)
+            .then((bars) => {
+                if (bars.length > 0) {
                     logger.debug('Returning bars:', bars.length, 'first:', bars[0], 'last:', bars[bars.length - 1]);
                     onHistoryCallback(bars, { noData: false });
                 } else {
-                    logger.debug('No candles returned, sending noData');
+                    // An empty page with noData: false would make TradingView repeat the same request
+                    logger.debug('No bars returned, sending noData');
                     onHistoryCallback([], { noData: true });
                 }
             })
@@ -262,6 +346,85 @@ class Datafeed implements IDatafeedChartApi, IDatafeedQuotesApi {
                 logger.error('getBars error:', error);
                 onErrorCallback(error instanceof Error ? error.message : String(error));
             });
+    }
+
+    /**
+     * Bars of one getBars page, oldest first. TradingView treats the page as covering [from, to) and
+     * never asks for that range again, so the page holds every bar in it, plus older bars until there
+     * are countBack (TradingView docs: getBars, "Correct amount of data"). A page longer than
+     * MAX_BARS_PER_REQUEST is loaded in several requests, newest first.
+     */
+    private async loadBars(
+        symbolInfo: LibrarySymbolInfo,
+        interval: CandleInterval,
+        { from, to, countBack, firstDataRequest }: PeriodParams
+    ): Promise<Bar[]> {
+        const days = sessionDays(symbolInfo.session);
+        const fromMs = from * 1000;
+        const toMs = to * 1000;
+        // Sizes the request for the rest of [from, to); an estimate that comes out short costs more requests, not a bar
+        const barSpacingMs = this.getFixedIntervalDurationMs(interval) ?? SHORTEST_MONTH_MS;
+        const bars: Bar[] = [];
+        // The server filters by candle time, which for D/W/M can be later than the bar time, so the first
+        // request reaches that much past 'to'.
+        let requestTo = (toMs + maxCandleDelayMs(interval)) * 1000;
+        // On later pages, bars at or after 'to' are dropped below: the previous page returned them. Usually that is
+        // the bar at 'to' (the server's 'to' is inclusive), so one more bar is requested; if more are dropped, the
+        // next request asks for the rest.
+        let boundaryBars = firstDataRequest ? 0 : 1;
+
+        for (;;) {
+            // Until countBack is reached, ask for the missing bars. After that, ask for as many bars as fit between
+            // 'from' and the oldest bar so far, plus one: an answer that goes past 'from' shows the range is complete.
+            const missing = countBack - bars.length;
+            const oldestMs = bars[bars.length - 1]?.time ?? toMs;
+            const wanted = missing > 0 ? missing + boundaryBars : Math.floor((oldestMs - fromMs) / barSpacingMs) + 1;
+            const maxResults = Math.min(wanted, MAX_BARS_PER_REQUEST);
+            const response = await this.api.marketData.getHistoricalBars(
+                symbolInfo.name,
+                interval,
+                0, // No 'from': reaching countBack can take bars older than it
+                requestTo,
+                maxResults,
+                'desc'
+            );
+            const candles = response.d ?? [];
+            logger.debug('getBars request:', { to: requestTo, maxResults, received: candles.length });
+
+            for (const candle of candles) {
+                const time = toBarTime(candle.t, interval, this.serverTimezone, days);
+                if (!firstDataRequest && time >= toMs) {
+                    continue;
+                }
+                // Older than the page and not needed for countBack
+                if (time < fromMs && bars.length >= countBack) {
+                    break;
+                }
+                bars.push({
+                    time,
+                    open: candle.o,
+                    high: candle.h,
+                    low: candle.l,
+                    close: candle.c,
+                    volume: candle.v || 0,
+                });
+            }
+
+            const oldest = candles[candles.length - 1];
+            // Fewer candles than requested: the server has nothing older.
+            // A candle after 'to' would not move the next request back, so stop rather than loop.
+            if (!oldest || candles.length < maxResults || oldest.t > requestTo) {
+                break;
+            }
+            // countBack reached, and the candles went back to 'from': the whole range is loaded
+            if (bars.length >= countBack && toBarTime(oldest.t, interval, this.serverTimezone, days) <= fromMs) {
+                break;
+            }
+            requestTo = oldest.t - 1;
+            boundaryBars = 0;
+        }
+
+        return bars.reverse();
     }
 
     private getBarL1ListenerId(subscriberUID: string): string {
@@ -347,24 +510,16 @@ class Datafeed implements IDatafeedChartApi, IDatafeedQuotesApi {
 
     private isQuoteInsideLatestBarInterval(subscriber: SubscriberInfo, quoteTimeMs: number): boolean {
         const latestOfficialBar = subscriber.latestOfficialBar;
-        if (!latestOfficialBar || quoteTimeMs < latestOfficialBar.time) {
+        if (!latestOfficialBar) {
             return false;
         }
-
-        if (subscriber.interval === 'M') {
-            const quoteDate = new Date(quoteTimeMs);
-            const barDate = new Date(latestOfficialBar.time);
-            return (
-                quoteDate.getUTCFullYear() === barDate.getUTCFullYear() &&
-                quoteDate.getUTCMonth() === barDate.getUTCMonth()
-            );
-        }
-
-        if (!subscriber.barDurationMs) {
-            return false;
-        }
-
-        return quoteTimeMs < latestOfficialBar.time + subscriber.barDurationMs;
+        return isQuoteInsideBar(
+            latestOfficialBar.time,
+            quoteTimeMs,
+            subscriber.interval,
+            subscriber.barDurationMs,
+            this.serverTimezone
+        );
     }
 
     /**
@@ -379,12 +534,13 @@ class Datafeed implements IDatafeedChartApi, IDatafeedQuotesApi {
         logger.debug('subscribeBars:', symbolInfo.name, resolution, subscriberUID);
         this.ensureReconnectHandler();
 
-        const interval = CONFIG.websocket.intervalMapping[resolution] as CandleInterval | undefined;
+        const interval = CONFIG.websocket.intervalMapping[resolution];
         if (!interval) {
             logger.warn(`Unsupported resolution for subscribeBars: ${resolution}`);
             return;
         }
 
+        const days = sessionDays(symbolInfo.session);
         const candleCallback = (data: unknown) => {
             const subscriber = this.subscribers[subscriberUID];
             if (!subscriber) {
@@ -403,7 +559,7 @@ class Datafeed implements IDatafeedChartApi, IDatafeedQuotesApi {
             }
 
             const bar: Bar = {
-                time: Math.floor(candle.t / 1000), // Convert microseconds to milliseconds
+                time: toBarTime(candle.t, subscriber.interval, this.serverTimezone, days),
                 open: candle.o,
                 high: candle.h,
                 low: candle.l,
